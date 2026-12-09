@@ -526,6 +526,52 @@ class TestForEachTileE2E(_DynamoResetTestCase):
             rtol=0,
         )
 
+    def test_gather_by_body_index_tiled_splits_across_cores(self):
+        """The per-trip index in `test_gather_by_body_index_tiled` (`K=8` entries)
+        is short enough for `_spread_small_gather_index` to spread it one entry per
+        stick, so the gather's entry dim splits across cores inside the loop body
+        instead of running on one core every trip.
+        """
+        from torch._inductor.utils import run_and_get_code
+        from torch_spyre._inductor import config
+
+        tokens, k, experts = 4, 8, 16
+        picked = torch.randint(
+            0, experts, (tokens, k), generator=torch.Generator().manual_seed(0)
+        )
+        entries = picked.float()[..., None].expand(tokens, k, 32).contiguous()
+        pool = (torch.arange(experts * STICK_COLS) % 257 / 64).to(torch.float16)
+        pool = pool.reshape(experts, STICK_COLS)
+
+        compiled = torch.compile(
+            gather_by_body_index_tiled_fn,
+            backend="inductor",
+            fullgraph=True,
+            dynamic=False,
+        )
+        dev_entries, dev_pool = entries.to(DEVICE_NAME), pool.to(DEVICE_NAME)
+        out, code = run_and_get_code(compiled, dev_entries, dev_pool)
+
+        torch.testing.assert_close(
+            out.cpu(),
+            gather_by_body_index_tiled_reference(entries, pool),
+            atol=0,
+            rtol=0,
+        )
+
+        if config.sencores > 1:
+            expected_split = max(
+                d for d in range(1, config.sencores + 1) if k % d == 0
+            )
+            self.assertIn(
+                f"sympify('c0'): (sympify('{k}'), {expected_split})",
+                code[0],
+                f"the per-trip {k}-entry gather index must split by "
+                f"{expected_split} at {config.sencores} cores: it should be "
+                "spread one entry per stick inside the loop body, not left on "
+                "one core",
+            )
+
     def test_computed_where_condition_in_broadcast_tile(self):
         from torch_spyre.ops.fallbacks import FallbackWarning
 

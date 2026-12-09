@@ -54,7 +54,7 @@ from .insert_restickify import (
 )
 from .ir import FixedTiledLayout
 from .logging_utils import get_inductor_logger
-from .loop_facts import is_looped
+from .loop_facts import read_advances_anywhere
 from .op_spec import IndirectAccess
 from .pass_utils import (
     AlignmentAccess,
@@ -499,15 +499,23 @@ def _spread_small_gather_index(
     cost of moving the index's few sticks.
 
     Applied only where the per-entry split uses more cores than the packed one
-    (``_spread_index_layout``), and to a gather outside a counted loop: a copy in
-    front of a looped gather would have to join its loop. Every index of the gather
-    whose entries share sticks is spread, or none is: one left packed would still
-    cap the entry dim.
+    (``_spread_index_layout``). Every index of the gather whose entries share
+    sticks is spread, or none is: one left packed would still cap the entry dim.
+
+    Works the same inside a counted loop (a per-token MoE step gathering with a
+    per-trip index, say): ``device_coordinates(..., op=op)`` already pins the
+    loop's trip counters to zero before reading the stick-sharing symbol, and
+    ``_insert_relayout_copy``'s ``insert_restickify_on_node_inputs`` already joins
+    an inserted copy to a looped consumer's loop (``place_copy_in_consumer_loops``),
+    so the copy runs once per trip rather than sitting in front of the loop with a
+    stale value. Excluded: an index read that itself advances with the loop
+    (``read_advances_anywhere``) -- a `for_each_tile` operand tiled into
+    successive sub-stick-wide slices, say, rather than a small one recomputed
+    afresh each trip. The spread's ``[Q, 32]`` layout has no affine term in common
+    with such a slice's addressing, and that combination belongs to the existing
+    sub-stick-advance guard (``UnalignedStickSplit``), not to this pass.
     """
     from . import config
-
-    if is_looped(op):
-        return op
 
     index_names = {
         e.args[0].name for e in indirect_access_subs_from_op(op).values() if e.args
@@ -524,6 +532,8 @@ def _spread_small_gather_index(
         stick_expr = device_coordinates(layout.device_layout, dep, None, op=op)[-1]
         if len(stick_expr.free_symbols) != 1:
             continue
+        if read_advances_anywhere(op, dep):
+            return op
         spread = _spread_index_layout(layout, config.sencores)
         if spread is None:
             return op
